@@ -14,9 +14,11 @@
 
 #include <arrow/status.h>
 #include <memory>
+#include <variant>
 
 namespace arrow {
 class RecordBatch;
+class RecordBatchReader;
 class Schema;
 } // namespace arrow
 
@@ -51,6 +53,12 @@ struct ClientRegistration {
 	                      std::shared_ptr<arrow::Schema> schema, vector<std::shared_ptr<arrow::RecordBatch>> batches)
 	    DUCKDB_REQUIRES(connection_mutex);
 	void ClearRequestReplay() DUCKDB_REQUIRES(connection_mutex);
+	// Release the previous query's rows before executing a new one, retaining its identity for replay validation.
+	void InvalidateQueryReplay() DUCKDB_REQUIRES(connection_mutex);
+	arrow::Status RestoreActionResponse(distributed::DistributedResponse &response) const
+	    DUCKDB_REQUIRES(connection_mutex);
+	arrow::Status CreateReplayReader(std::shared_ptr<arrow::RecordBatchReader> &reader) const
+	    DUCKDB_REQUIRES(connection_mutex);
 
 	distributed::ClientRole role;
 	// Declared before the connection so the instance outlives every session opened on it.
@@ -75,16 +83,23 @@ struct ClientRegistration {
 	// Only the latest request in an active transaction is retained. A retry with the same sequence replays this
 	// result, while a newer sequence replaces it, keeping replay memory bounded apart from the latest query result.
 	uint64_t last_request_sequence DUCKDB_GUARDED_BY(connection_mutex) = INVALID_REQUEST_SEQUENCE;
-	ClientRequestTransport last_request_transport DUCKDB_GUARDED_BY(connection_mutex) = ClientRequestTransport::NONE;
-	string last_request_signature DUCKDB_GUARDED_BY(connection_mutex);
-	string last_action_response DUCKDB_GUARDED_BY(connection_mutex);
-	std::shared_ptr<arrow::Schema> last_query_schema DUCKDB_GUARDED_BY(connection_mutex);
-	vector<std::shared_ptr<arrow::RecordBatch>> last_query_batches DUCKDB_GUARDED_BY(connection_mutex);
 	// TODO(hjiang): Bound the in-memory query replay cache and explicitly reject replay when a result exceeds the
 	// limit; consider spilling oversized replay results to object storage.
 	// TODO: Persist the finished transaction watermark and outcome with authoritative data across server restarts.
 
 private:
+	struct QueryReplay {
+		std::shared_ptr<arrow::Schema> schema;
+		vector<std::shared_ptr<arrow::RecordBatch>> batches;
+	};
+	struct RequestReplay {
+		ClientRequestTransport transport = ClientRequestTransport::NONE;
+		string signature;
+		std::variant<std::monostate, string, QueryReplay> result;
+	};
+	// The sequence watermark above also covers BEGIN and invalidated results, independently of this payload.
+	RequestReplay replay_entry DUCKDB_GUARDED_BY(connection_mutex);
+
 	// Start a replay entry for a completed request, finishing its transaction when it ran in autocommit mode.
 	void RecordCompletedRequest(const distributed::DistributedRequest &request, ClientRequestTransport transport,
 	                            const string &signature) DUCKDB_REQUIRES(connection_mutex);

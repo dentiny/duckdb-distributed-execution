@@ -212,8 +212,8 @@ arrow::Status DistributedFlightServer::DoGetImpl(const arrow::flight::ServerCall
 	const concurrency::lock_guard<concurrency::mutex> connection_lock(registration->connection_mutex);
 	ARROW_RETURN_NOT_OK(request_handler->HandleQuery(request, *registration));
 
-	ARROW_ASSIGN_OR_RAISE(
-	    auto reader, arrow::RecordBatchReader::Make(registration->last_query_batches, registration->last_query_schema));
+	std::shared_ptr<arrow::RecordBatchReader> reader;
+	ARROW_RETURN_NOT_OK(registration->CreateReplayReader(reader));
 	auto data_stream = std::make_unique<arrow::flight::RecordBatchStream>(reader);
 	if (test_state.ShouldFailScanResponse()) {
 		return arrow::Status::IOError("Injected lost scan response");

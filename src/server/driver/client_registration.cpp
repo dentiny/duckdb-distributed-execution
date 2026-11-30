@@ -8,6 +8,8 @@
 #include "server/object_storage_database.hpp"
 #include "utils/time_utils.hpp"
 
+#include <arrow/record_batch.h>
+
 namespace duckdb {
 
 ClientRegistration::ClientRegistration(shared_ptr<ServedDatabase> served_database_p,
@@ -60,15 +62,19 @@ arrow::Status ClientRegistration::CheckRequestReplay(const distributed::Distribu
 	if (request.request_sequence() < last_request_sequence) {
 		return arrow::Status::Invalid("Request sequence is older than the replay window");
 	}
-	if (last_request_transport != transport || last_request_signature != signature) {
+	if (replay_entry.transport != transport || replay_entry.signature != signature) {
 		return arrow::Status::Invalid("Request sequence was reused for a different operation");
 	}
 	if (transport == ClientRequestTransport::DO_GET) {
-		if (!last_query_schema) {
+		auto query = std::get_if<QueryReplay>(&replay_entry.result);
+		if (!query || !query->schema) {
 			return arrow::Status::Invalid("Query result is unavailable for replay");
 		}
-	} else if (last_action_response.empty()) {
-		return arrow::Status::Invalid("Operation result is unavailable for replay");
+	} else {
+		auto action = std::get_if<string>(&replay_entry.result);
+		if (!action || action->empty()) {
+			return arrow::Status::Invalid("Operation result is unavailable for replay");
+		}
 	}
 	replay = true;
 	return arrow::Status::OK();
@@ -78,32 +84,50 @@ void ClientRegistration::CacheActionResponse(const distributed::DistributedReque
                                              ClientRequestTransport transport, const string &signature,
                                              const distributed::DistributedResponse &response) {
 	RecordCompletedRequest(request, transport, signature);
-	last_action_response = response.SerializeAsString();
+	replay_entry.result = response.SerializeAsString();
 }
 
 void ClientRegistration::CacheQueryResult(const distributed::DistributedRequest &request, const string &signature,
                                           std::shared_ptr<arrow::Schema> schema,
                                           vector<std::shared_ptr<arrow::RecordBatch>> batches) {
 	RecordCompletedRequest(request, ClientRequestTransport::DO_GET, signature);
-	last_query_schema = std::move(schema);
-	last_query_batches = std::move(batches);
+	replay_entry.result = QueryReplay {std::move(schema), std::move(batches)};
 }
 
 void ClientRegistration::ClearRequestReplay() {
 	last_request_sequence = INVALID_REQUEST_SEQUENCE;
-	last_request_transport = ClientRequestTransport::NONE;
-	last_request_signature.clear();
-	last_action_response.clear();
-	last_query_schema.reset();
-	last_query_batches.clear();
+	replay_entry = RequestReplay();
+}
+
+void ClientRegistration::InvalidateQueryReplay() {
+	if (std::holds_alternative<QueryReplay>(replay_entry.result)) {
+		replay_entry.result = std::monostate();
+	}
+}
+
+arrow::Status ClientRegistration::RestoreActionResponse(distributed::DistributedResponse &response) const {
+	auto action = std::get_if<string>(&replay_entry.result);
+	if (!action || !response.ParseFromString(*action)) {
+		return arrow::Status::Invalid("Failed to parse cached operation response");
+	}
+	return arrow::Status::OK();
+}
+
+arrow::Status ClientRegistration::CreateReplayReader(std::shared_ptr<arrow::RecordBatchReader> &reader) const {
+	auto query = std::get_if<QueryReplay>(&replay_entry.result);
+	if (!query || !query->schema) {
+		return arrow::Status::Invalid("Query result is unavailable for replay");
+	}
+	ARROW_ASSIGN_OR_RAISE(reader, arrow::RecordBatchReader::Make(query->batches, query->schema));
+	return arrow::Status::OK();
 }
 
 void ClientRegistration::RecordCompletedRequest(const distributed::DistributedRequest &request,
                                                 ClientRequestTransport transport, const string &signature) {
 	ClearRequestReplay();
 	last_request_sequence = request.request_sequence();
-	last_request_transport = transport;
-	last_request_signature = signature;
+	replay_entry.transport = transport;
+	replay_entry.signature = signature;
 	if (request.transaction_mode() == distributed::TRANSACTION_MODE_AUTOCOMMIT) {
 		finished_transaction_id = request.transaction_id();
 		finished_transaction_status = distributed::TRANSACTION_STATUS_COMMITTED;
