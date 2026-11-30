@@ -7,7 +7,9 @@
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/planner.hpp"
+#include "server/driver/distributed_executor.hpp"
 #include "server/driver/plan_serializer.hpp"
+#include "server/driver/worker_manager.hpp"
 #include "server/driver/worker_fragment_pushdown.hpp"
 #include "server/driver/worker_node_client.hpp"
 #include "server/object_storage_database.hpp"
@@ -253,5 +255,51 @@ TEST_CASE("Exchanges are readable only once their producer finishes", "[exchange
 	REQUIRE_FALSE(stream.ok());
 	REQUIRE(StringUtil::Contains(stream.status().ToString(), "already has a producer"));
 	REQUIRE(ReadAll(client.ReadExchange("x", 1)).size() == 2);
+	worker.Shutdown();
+}
+
+TEST_CASE("Exchange owners release successful and failed producers", "[exchange]") {
+	ExchangeFixture fixture("duckherder_exchange_owner");
+	WorkerNode worker("exchange_owner_worker", "localhost", 0);
+	REQUIRE(worker.Start().ok());
+	WorkerNodeClient client(worker.GetLocation());
+	REQUIRE(client.Connect().ok());
+	WorkerManager manager(fixture.database->GetInstance());
+	REQUIRE(manager.RegisterWorker("exchange_owner_worker", worker.GetLocation()).ok());
+	DistributedExecutor executor(manager, *fixture.con, fixture.config);
+	bool fail_producer = false;
+	bool unwind = false;
+	SECTION("Completed producer") {
+	}
+	SECTION("Failed producer") {
+		fail_producer = true;
+	}
+	SECTION("Exception after producer starts") {
+		unwind = true;
+	}
+	const auto sql = fail_producer ? "SELECT id, 5::INTEGER FROM t" : "SELECT id, 0::INTEGER FROM t";
+	auto request = fixture.Producer(sql, "unused", 1);
+	string exchange_id;
+	auto produce = [&]() {
+		auto exchanges = make_uniq<ExchangeSet>(executor);
+		auto &source = exchanges->Add();
+		REQUIRE(executor.ExecuteProducers({request.serialized_plan()}, 1, source) == !fail_producer);
+		exchange_id = source.exchange_id();
+		REQUIRE(source.producers_size() == 1);
+		if (!fail_producer) {
+			REQUIRE_FALSE(ReadAll(client.ReadExchange(exchange_id, 0)).empty());
+		}
+		if (unwind) {
+			throw IOException("Stop after production");
+		}
+	};
+	if (unwind) {
+		REQUIRE_THROWS_AS(produce(), IOException);
+	} else {
+		produce();
+	}
+	auto released = client.ReadExchange(exchange_id, 0);
+	REQUIRE_FALSE(released.ok());
+	REQUIRE(StringUtil::Contains(released.status().ToString(), "has no exchange"));
 	worker.Shutdown();
 }

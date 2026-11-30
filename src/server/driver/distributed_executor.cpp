@@ -17,6 +17,24 @@
 
 namespace duckdb {
 
+ExchangeSet::ExchangeSet(DistributedExecutor &executor_p) : executor(executor_p) {
+}
+
+ExchangeSet::~ExchangeSet() {
+	for (const auto &source : sources) {
+		executor.ReleaseExchange(source);
+	}
+}
+
+distributed::ExchangeSource &ExchangeSet::Add() {
+	sources.emplace_back();
+	return sources.back();
+}
+
+const vector<distributed::ExchangeSource> &ExchangeSet::Sources() const {
+	return sources;
+}
+
 DistributedExecutor::DistributedExecutor(WorkerManager &worker_manager_p, Connection &conn_p,
                                          distributed::StorageConfig storage_config_p)
     : worker_manager(worker_manager_p), conn(conn_p), storage_config(std::move(storage_config_p)) {
@@ -63,16 +81,7 @@ bool DistributedExecutor::ExecuteProducers(const vector<string> &plans, idx_t bu
 	vector<std::unique_ptr<arrow::flight::FlightStreamReader>> streams;
 	// A producer that fails after it starts keeps an unsealed buffer, so every worker sent one is a producer, also if
 	// the dispatch throws.
-	vector<string> producers;
-	bool started;
-	try {
-		started = Dispatch(requests, streams, producers);
-	} catch (...) {
-		*source.mutable_producers() = {producers.begin(), producers.end()};
-		throw;
-	}
-	*source.mutable_producers() = {producers.begin(), producers.end()};
-	if (!started) {
+	if (!Dispatch(requests, streams, source)) {
 		return false;
 	}
 	// A producer returns its row counts once it has sealed its buckets.
@@ -105,7 +114,7 @@ void DistributedExecutor::ReleaseExchange(const distributed::ExchangeSource &sou
 
 bool DistributedExecutor::Dispatch(const vector<distributed::ExecutePartitionRequest> &requests,
                                    vector<std::unique_ptr<arrow::flight::FlightStreamReader>> &streams,
-                                   optional_ptr<vector<string>> locations) {
+                                   optional_ptr<distributed::ExchangeSource> source) {
 	auto &db_instance = *conn.context->db;
 	auto workers = worker_manager.GetAvailableWorkers();
 	if (workers.empty()) {
@@ -122,10 +131,10 @@ bool DistributedExecutor::Dispatch(const vector<distributed::ExecutePartitionReq
 		                                                 requests.size(), workers.size()));
 		return false;
 	}
-	if (locations) {
-		locations->clear();
+	if (source) {
+		source->clear_producers();
 		for (idx_t task_idx = 0; task_idx < requests.size(); ++task_idx) {
-			locations->emplace_back(workers[task_idx]->location);
+			source->add_producers(workers[task_idx]->location);
 		}
 	}
 	streams.clear();

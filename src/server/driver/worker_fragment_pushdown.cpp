@@ -101,7 +101,6 @@ public:
 				stream->Cancel();
 			}
 		}
-		fragment_state->ReleaseExchanges(exchanges);
 	}
 
 	idx_t MaxThreads() const override {
@@ -118,15 +117,8 @@ public:
 		start_time = std::chrono::steady_clock::now();
 		info.sql = fragment.description;
 		vector<std::unique_ptr<arrow::flight::FlightStreamReader>> task_streams;
-		vector<distributed::ExchangeSource> task_exchanges;
-		bool distributed;
-		try {
-			distributed = fragment_state->StartTasks(fragment, task_streams, task_exchanges);
-		} catch (...) {
-			fragment_state->ReleaseExchanges(task_exchanges);
-			throw;
-		}
-		if (distributed) {
+		auto task_exchanges = fragment_state->StartTasks(fragment, task_streams);
+		if (task_exchanges) {
 			info.execution_mode =
 			    task_streams.size() == 1 ? QueryExecutionMode::DELEGATED : QueryExecutionMode::ROW_GROUP_PARTITION;
 			info.merge_strategy = fragment.merge_strategy;
@@ -137,7 +129,6 @@ public:
 			exchanges = std::move(task_exchanges);
 			return;
 		}
-		fragment_state->ReleaseExchanges(task_exchanges);
 		auto local_chunks = fragment_state->ExecuteLocally(fragment);
 		RecordExecution();
 		const concurrency::lock_guard<concurrency::mutex> lock(mu);
@@ -222,9 +213,9 @@ private:
 	std::chrono::steady_clock::time_point start_time;
 	QueryExecutionInfo info;
 	concurrency::mutex mu;
+	// Declared before streams so their cancellation and destruction precede exchange release.
+	unique_ptr<ExchangeSet> exchanges DUCKDB_GUARDED_BY(mu);
 	vector<std::unique_ptr<arrow::flight::FlightStreamReader>> streams DUCKDB_GUARDED_BY(mu);
-	// Released with this state, after the tasks have read them.
-	vector<distributed::ExchangeSource> exchanges DUCKDB_GUARDED_BY(mu);
 	idx_t next_stream DUCKDB_GUARDED_BY(mu) = 0;
 	idx_t finished_streams DUCKDB_GUARDED_BY(mu) = 0;
 	vector<unique_ptr<DataChunk>> chunks DUCKDB_GUARDED_BY(mu);
@@ -1215,22 +1206,19 @@ WorkerFragmentState::WorkerFragmentState(DistributedExecutor &executor_p, Connec
                   ->GetCatalog()) {
 }
 
-bool WorkerFragmentState::StartTasks(const WorkerFragment &fragment,
-                                     vector<std::unique_ptr<arrow::flight::FlightStreamReader>> &streams,
-                                     vector<distributed::ExchangeSource> &exchanges) {
+unique_ptr<ExchangeSet>
+WorkerFragmentState::StartTasks(const WorkerFragment &fragment,
+                                vector<std::unique_ptr<arrow::flight::FlightStreamReader>> &streams) {
+	auto exchanges = make_uniq<ExchangeSet>(executor);
 	for (const auto &exchange : fragment.exchanges) {
-		exchanges.emplace_back();
-		if (!executor.ExecuteProducers(exchange.producer_plans, exchange.bucket_count, exchanges.back())) {
-			return false;
+		if (!executor.ExecuteProducers(exchange.producer_plans, exchange.bucket_count, exchanges->Add())) {
+			return nullptr;
 		}
 	}
-	return executor.ExecutePlans(fragment.task_plans, exchanges, streams);
-}
-
-void WorkerFragmentState::ReleaseExchanges(const vector<distributed::ExchangeSource> &exchanges) {
-	for (const auto &exchange : exchanges) {
-		executor.ReleaseExchange(exchange);
+	if (!executor.ExecutePlans(fragment.task_plans, exchanges->Sources(), streams)) {
+		return nullptr;
 	}
+	return exchanges;
 }
 
 vector<unique_ptr<DataChunk>> WorkerFragmentState::ExecuteLocally(const WorkerFragment &fragment) {
