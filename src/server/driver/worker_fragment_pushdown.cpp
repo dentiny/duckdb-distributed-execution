@@ -655,14 +655,52 @@ vector<string> SerializeProducerPlans(ClientContext &context, Binder &binder, Lo
 	return SerializeTaskPlans(context, *producer, *FindScan(*producer, table_index), max_tasks);
 }
 
-// Writes fragment's plan and task plans from worker_plan, the workers' copy of a plan over input, and marks in split
-// which of scans the tasks split. Tries the scans from the most read bytes down: by key ranges with the inputs
-// equi-joined to it on a key they are ordered on, else alone by rowid ranges; the others are replicated. Keeps the
-// first split AnalyzeSplit accepts. If there is none, or a Join should stay local, tries key ranges again with the
-// inputs not ordered on the key shuffled to the tasks through exchanges. Returns false if that fails too.
+vector<idx_t> RowGroupStarts(LogicalGet &partitioned) {
+	vector<idx_t> row_group_starts;
+	auto row_groups = partitioned.GetTable()->GetStorage().GetRowGroupCollection()->GetRowGroups();
+	for (auto segment = row_groups->GetRootSegment(); segment; segment = row_groups->GetNextSegment(*segment)) {
+		row_group_starts.emplace_back(segment->GetRowStart());
+	}
+	return row_group_starts;
+}
+
+vector<string> SerializeRowIdTaskPlans(ClientContext &context, LogicalOperator &plan, LogicalGet &partitioned,
+                                       const vector<idx_t> &row_group_starts, idx_t num_tasks) {
+	if (num_tasks <= 1) {
+		return {PlanSerializer::SerializeLogicalPlan(plan)};
+	}
+	// The row groups are those at planning time. The first task starts at rowid 0 and the last has no upper bound, so
+	// the tasks still cover every row if rows are appended before the plan executes, e.g. by a prepared statement.
+	vector<string> plans;
+	plans.reserve(num_tasks);
+	for (idx_t task = 0; task < num_tasks; ++task) {
+		const auto first = task * row_group_starts.size() / num_tasks;
+		const auto last = (task + 1) * row_group_starts.size() / num_tasks;
+		auto copy = plan.Copy(context);
+		AddRowIdRange(*FindScan(*copy, partitioned.table_index), task == 0 ? 0 : row_group_starts[first],
+		              task + 1 == num_tasks ? optional_idx() : optional_idx(row_group_starts[last]));
+		plans.emplace_back(PlanSerializer::SerializeLogicalPlan(*copy));
+	}
+	return plans;
+}
+
+struct TaskPartition {
+	idx_t scan_index;
+	KeyRangePartition key_ranges;
+	vector<idx_t> row_group_starts;
+	idx_t num_tasks;
+	vector<ScanSplit> split;
+};
+
+// Selects a split before changing worker_plan or serializing tasks. Marks in split which scans the tasks split. Tries
+// the scans from the most read bytes down: by key ranges with the inputs equi-joined to it on a key they are ordered
+// on, else alone by rowid ranges; the others are replicated. Keeps the first split AnalyzeSplit accepts. If there is
+// none, or a Join should stay local, tries key ranges again with the inputs not ordered on the key shuffled to the
+// tasks through exchanges. Returns false if that fails too.
 bool PlanTasks(ClientContext &context, Binder &binder, WorkerFragmentState &state, LogicalOperator &input,
                const vector<reference<LogicalGet>> &scans, LogicalOperator &worker_plan, WorkerFragment &fragment,
                vector<ScanSplit> &split) {
+	const auto max_tasks = state.NumWorkers();
 	Value setting;
 	context.TryGetCurrentSetting(Identifier(JOIN_PARTITIONING_SETTING), setting);
 	const auto join_partitioning = setting.IsNull() ? string("auto") : StringUtil::Lower(setting.ToString());
@@ -695,13 +733,13 @@ bool PlanTasks(ClientContext &context, Binder &binder, WorkerFragmentState &stat
 	}
 	std::stable_sort(order.begin(), order.end(),
 	                 [&](idx_t a, idx_t b) { return costs[a].scan_bytes > costs[b].scan_bytes; });
-	auto try_split = [&](bool shuffle) {
+	auto choose_split = [&](bool shuffle) -> unique_ptr<TaskPartition> {
 		optional_idx partitioned_idx;
 		KeyRangePartition key_ranges;
 		for (const auto idx : order) {
 			auto &candidate = scans[idx].get();
 			if (scans.size() > 1 &&
-			    FindKeyRangePartition(input, candidate, scans, costs, state.NumWorkers(), shuffle, key_ranges) &&
+			    FindKeyRangePartition(input, candidate, scans, costs, max_tasks, shuffle, key_ranges) &&
 			    IsSplit(AnalyzeSplit(input, key_ranges, optional_idx()))) {
 				partitioned_idx = idx;
 				break;
@@ -713,53 +751,41 @@ bool PlanTasks(ClientContext &context, Binder &binder, WorkerFragmentState &stat
 			}
 		}
 		if (!partitioned_idx.IsValid()) {
-			return false;
+			return nullptr;
 		}
-		auto &partitioned = scans[partitioned_idx.GetIndex()].get();
-		UnflipDelimJoins(worker_plan);
-		fragment.plan = PlanSerializer::SerializeLogicalPlan(worker_plan);
-		fragment.exchanges.clear();
-		if (!key_ranges.scans.empty()) {
-			fragment.task_plans = SerializeKeyRangeTaskPlans(context, binder, worker_plan, key_ranges);
-			// In the order of the shuffled scans in key_ranges, which numbers the task plans' exchange reads.
-			for (const auto &scan : key_ranges.scans) {
-				if (!scan.shuffled) {
-					continue;
-				}
-				WorkerExchange exchange;
-				exchange.bucket_count = fragment.task_plans.size();
-				exchange.producer_plans =
-				    SerializeProducerPlans(context, binder, *FindScan(worker_plan, scan.table_index), scan.column,
-				                           key_ranges.cuts, state.NumWorkers());
-				fragment.exchanges.emplace_back(std::move(exchange));
-			}
+		auto candidate = make_uniq<TaskPartition>();
+		candidate->scan_index = partitioned_idx.GetIndex();
+		candidate->key_ranges = std::move(key_ranges);
+		auto &partitioned = scans[candidate->scan_index].get();
+		if (candidate->key_ranges.scans.empty()) {
+			candidate->row_group_starts = RowGroupStarts(partitioned);
+			candidate->num_tasks = MaxValue<idx_t>(MinValue<idx_t>(max_tasks, candidate->row_group_starts.size()), 1);
 		} else {
-			fragment.task_plans = SerializeTaskPlans(
-			    context, worker_plan, *FindScan(worker_plan, partitioned.table_index), state.NumWorkers());
+			candidate->num_tasks = candidate->key_ranges.cuts.size() + 1;
 		}
-		split.assign(scans.size(), ScanSplit::REPLICATED);
+		candidate->split.assign(scans.size(), ScanSplit::REPLICATED);
 		for (idx_t idx = 0; idx < scans.size(); ++idx) {
 			if (&scans[idx].get() == &partitioned) {
-				split[idx] = ScanSplit::PARTITIONED;
+				candidate->split[idx] = ScanSplit::PARTITIONED;
 			}
-			for (const auto &scan : key_ranges.scans) {
+			for (const auto &scan : candidate->key_ranges.scans) {
 				if (scan.table_index == scans[idx].get().table_index) {
-					split[idx] = scan.shuffled ? ScanSplit::SHUFFLED : ScanSplit::PARTITIONED;
+					candidate->split[idx] = scan.shuffled ? ScanSplit::SHUFFLED : ScanSplit::PARTITIONED;
 				}
 			}
 		}
 		// Repeating the other tables' scans in every task only pays off if a Join is split across workers.
 		if (scans.size() > 1) {
-			const auto num_tasks = fragment.task_plans.size();
+			const auto num_tasks = candidate->num_tasks;
 			if (num_tasks < 2) {
-				return false;
+				return nullptr;
 			}
 			// Split inputs count as partitioned; the others are replicated. A replicated input joins the stream of the
 			// largest split input, so only that input's build is compared with it.
-			JoinInputCost partitioned_cost {0, costs[partitioned_idx.GetIndex()].build_bytes};
+			JoinInputCost partitioned_cost {0, costs[candidate->scan_index].build_bytes};
 			vector<JoinInputCost> replicated_costs;
 			for (idx_t idx = 0; idx < costs.size(); ++idx) {
-				if (split[idx] != ScanSplit::REPLICATED) {
+				if (candidate->split[idx] != ScanSplit::REPLICATED) {
 					partitioned_cost.scan_bytes += costs[idx].scan_bytes;
 				} else {
 					replicated_costs.push_back(costs[idx]);
@@ -770,12 +796,44 @@ bool PlanTasks(ClientContext &context, Binder &binder, WorkerFragmentState &stat
 			if (join_partitioning == "auto" &&
 			    !ShouldPartitionJoin(partitioned_cost, replicated_costs, num_tasks,
 			                         static_cast<double>(BufferManager::GetBufferManager(context).GetMaxMemory()))) {
-				return false;
+				return nullptr;
 			}
 		}
-		return true;
+		return candidate;
 	};
-	return try_split(false) || (scans.size() > 1 && try_split(true));
+	auto candidate = choose_split(false);
+	if (!candidate && scans.size() > 1) {
+		candidate = choose_split(true);
+	}
+	if (!candidate) {
+		return false;
+	}
+	WorkerFragment planned;
+	UnflipDelimJoins(worker_plan);
+	planned.plan = PlanSerializer::SerializeLogicalPlan(worker_plan);
+	if (!candidate->key_ranges.scans.empty()) {
+		planned.task_plans = SerializeKeyRangeTaskPlans(context, binder, worker_plan, candidate->key_ranges);
+		// Shuffled scans use the same exchange indexes as the task plans.
+		for (const auto &scan : candidate->key_ranges.scans) {
+			if (!scan.shuffled) {
+				continue;
+			}
+			WorkerExchange exchange;
+			exchange.bucket_count = planned.task_plans.size();
+			exchange.producer_plans = SerializeProducerPlans(context, binder, *FindScan(worker_plan, scan.table_index),
+			                                                 scan.column, candidate->key_ranges.cuts, max_tasks);
+			planned.exchanges.emplace_back(std::move(exchange));
+		}
+	} else {
+		planned.task_plans = SerializeRowIdTaskPlans(
+		    context, worker_plan, *FindScan(worker_plan, scans[candidate->scan_index].get().table_index),
+		    candidate->row_group_starts, candidate->num_tasks);
+	}
+	fragment.plan = std::move(planned.plan);
+	fragment.task_plans = std::move(planned.task_plans);
+	fragment.exchanges = std::move(planned.exchanges);
+	split = std::move(candidate->split);
+	return true;
 }
 
 // Describes aggregate over scans, marking the split ones.
@@ -1174,29 +1232,10 @@ void OptimizeWorkerFragments(OptimizerExtensionInput &input, unique_ptr<LogicalO
 
 vector<string> SerializeTaskPlans(ClientContext &context, LogicalOperator &plan, LogicalGet &partitioned,
                                   idx_t max_tasks) {
-	vector<idx_t> row_group_starts;
-	auto row_groups = partitioned.GetTable()->GetStorage().GetRowGroupCollection()->GetRowGroups();
-	for (auto segment = row_groups->GetRootSegment(); segment; segment = row_groups->GetNextSegment(*segment)) {
-		row_group_starts.emplace_back(segment->GetRowStart());
-	}
+	auto row_group_starts = RowGroupStarts(partitioned);
 	// Rowid pruning is row-group granular, so splitting a row group would make each task read all of it.
-	const auto num_tasks = MinValue<idx_t>(max_tasks, row_group_starts.size());
-	if (num_tasks <= 1) {
-		return {PlanSerializer::SerializeLogicalPlan(plan)};
-	}
-	// The row groups are those at planning time. The first task starts at rowid 0 and the last has no upper bound, so
-	// the tasks still cover every row if rows are appended before the plan executes, e.g. by a prepared statement.
-	vector<string> plans;
-	plans.reserve(num_tasks);
-	for (idx_t task = 0; task < num_tasks; ++task) {
-		const auto first = task * row_group_starts.size() / num_tasks;
-		const auto last = (task + 1) * row_group_starts.size() / num_tasks;
-		auto copy = plan.Copy(context);
-		AddRowIdRange(*FindScan(*copy, partitioned.table_index), task == 0 ? 0 : row_group_starts[first],
-		              task + 1 == num_tasks ? optional_idx() : optional_idx(row_group_starts[last]));
-		plans.emplace_back(PlanSerializer::SerializeLogicalPlan(*copy));
-	}
-	return plans;
+	const auto num_tasks = MaxValue<idx_t>(MinValue<idx_t>(max_tasks, row_group_starts.size()), 1);
+	return SerializeRowIdTaskPlans(context, plan, partitioned, row_group_starts, num_tasks);
 }
 
 WorkerFragmentState::WorkerFragmentState(DistributedExecutor &executor_p, Connection &connection_p)
