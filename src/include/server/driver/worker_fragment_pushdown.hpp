@@ -22,6 +22,7 @@ class Catalog;
 class Connection;
 class DBConfig;
 class DistributedExecutor;
+class ExchangeSet;
 class LogicalGet;
 class LogicalOperator;
 class TableCatalogEntry;
@@ -55,11 +56,9 @@ public:
 
 	WorkerFragmentState(DistributedExecutor &executor_p, Connection &connection_p);
 
-	// Fills the fragment's exchanges, then starts its tasks and stores each task's result stream in streams. Adds every
-	// exchange it creates to exchanges, for ReleaseExchanges. Returns false if a producer fails or a task cannot start.
-	bool StartTasks(const WorkerFragment &fragment, vector<std::unique_ptr<arrow::flight::FlightStreamReader>> &streams,
-	                vector<distributed::ExchangeSource> &exchanges);
-	void ReleaseExchanges(const vector<distributed::ExchangeSource> &exchanges);
+	// Starts producers and tasks. Returns their exchange owner on success, or null after cleanup on failure.
+	unique_ptr<ExchangeSet> StartTasks(const WorkerFragment &fragment,
+	                                   vector<std::unique_ptr<arrow::flight::FlightStreamReader>> &streams);
 	// Runs the whole fragment on the driver and returns its result as chunks of arbitrary size.
 	vector<unique_ptr<DataChunk>> ExecuteLocally(const WorkerFragment &fragment);
 	void RecordExecution(QueryExecutionInfo info);

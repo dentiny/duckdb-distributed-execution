@@ -20,6 +20,23 @@ namespace duckdb {
 // Forward declaration.
 class Connection;
 class WorkerManager;
+class DistributedExecutor;
+
+// Owns the exchanges of one execution, including producers that only started before a failure.
+class ExchangeSet {
+public:
+	explicit ExchangeSet(DistributedExecutor &executor_p);
+	~ExchangeSet();
+	ExchangeSet(const ExchangeSet &) = delete;
+	ExchangeSet &operator=(const ExchangeSet &) = delete;
+
+	distributed::ExchangeSource &Add();
+	const vector<distributed::ExchangeSource> &Sources() const;
+
+private:
+	DistributedExecutor &executor;
+	vector<distributed::ExchangeSource> sources;
+};
 
 // Runs serialized plan fragments on worker nodes.
 class DistributedExecutor {
@@ -41,11 +58,11 @@ public:
 
 private:
 	// Sends requests[i] to the i-th available worker and stores the stream of its result in streams. Returns false if
-	// there are fewer workers than requests or a task cannot start. Sets locations, if given, to the workers' locations
-	// before sending any request.
+	// there are fewer workers than requests or a task cannot start. Sets source's producers, if given, to their
+	// locations before sending any request.
 	bool Dispatch(const vector<distributed::ExecutePartitionRequest> &requests,
 	              vector<std::unique_ptr<arrow::flight::FlightStreamReader>> &streams,
-	              optional_ptr<vector<string>> locations = nullptr);
+	              optional_ptr<distributed::ExchangeSource> source = nullptr);
 	distributed::ExecutePartitionRequest MakeRequest(const string &plan) const;
 
 	WorkerManager &worker_manager;
