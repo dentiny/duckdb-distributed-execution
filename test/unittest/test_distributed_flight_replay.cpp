@@ -2,6 +2,16 @@
 
 #include "distributed.pb.h"
 #include "flight_test_utils.hpp"
+#include "duckdb.hpp"
+#include "server/driver/client_request_handler.hpp"
+#include "server/driver/query_history.hpp"
+#include "server/driver/served_database.hpp"
+#include "server/driver/transaction_request_handler.hpp"
+#include "server/driver/worker_manager.hpp"
+#include "server/object_storage_database.hpp"
+
+#include <arrow/record_batch.h>
+#include <arrow/type.h>
 
 using namespace duckdb; // NOLINT
 
@@ -189,4 +199,68 @@ TEST_CASE("Lost query response replays the materialized result", "[distributed_f
 	server.GetTestStateForTesting().InjectFault(DistributedFlightServerTestFault::SCAN_RESPONSE);
 	REQUIRE(CountRows(client, "lost_query_response") == 1);
 	REQUIRE(server.GetQueryExecutions().size() == query_count + 1);
+}
+
+TEST_CASE("Failed queries preserve the replay watermark and invalidate only query results", "[distributed_flight]") {
+	DuckDB db(nullptr);
+	WorkerManager manager(db);
+	distributed::StorageConfig config;
+	auto database = make_shared_ptr<ServedDatabase>(config);
+	ClientRegistration registration(database, make_uniq<Connection>(db), nullptr, manager,
+	                                distributed::CLIENT_ROLE_READ_ONLY, config);
+	QueryHistory history;
+	ClientRequestHandler handler(*db.instance, history);
+	DistributedFlightServerTestState test_state;
+	TransactionRequestHandler transactions(test_state);
+	const concurrency::lock_guard<concurrency::mutex> lock(registration.connection_mutex);
+	auto request = [](uint64_t sequence) {
+		distributed::DistributedRequest result;
+		result.set_transaction_id(INITIAL_TRANSACTION_ID);
+		result.set_request_sequence(sequence);
+		result.set_transaction_mode(distributed::TRANSACTION_MODE_EXPLICIT);
+		return result;
+	};
+	auto begin = request(1);
+	begin.mutable_transaction()->set_action(distributed::TRANSACTION_ACTION_BEGIN);
+	distributed::DistributedResponse response;
+	REQUIRE(transactions.Handle(begin, registration, response).ok());
+	REQUIRE(response.success());
+	REQUIRE(registration.last_request_sequence == 1);
+	bool replay = false;
+	// BEGIN consumes a sequence without producing an operation replay entry.
+	REQUIRE_FALSE(
+	    registration.CheckRequestReplay(begin, ClientRequestTransport::ACTION, begin.SerializeAsString(), replay).ok());
+
+	auto failing_query = request(3);
+	failing_query.mutable_query()->set_sql("CREATE TABLE forbidden_write (id INTEGER)");
+	SECTION("A failed query releases the previous query result but retains its identity") {
+		auto query = request(2);
+		query.mutable_query()->set_sql("SELECT 42 AS answer WHERE false");
+		REQUIRE(handler.HandleQuery(query, registration).ok());
+		std::shared_ptr<arrow::RecordBatchReader> reader;
+		REQUIRE(registration.CreateReplayReader(reader).ok());
+		REQUIRE(reader->schema()->num_fields() == 1);
+		REQUIRE(handler.HandleQuery(query, registration).ok());
+		REQUIRE_FALSE(handler.HandleQuery(failing_query, registration).ok());
+		REQUIRE(registration.last_request_sequence == 2);
+		auto old_result = handler.HandleQuery(query, registration);
+		REQUIRE_FALSE(old_result.ok());
+		REQUIRE(old_result.message() == "Query result is unavailable for replay");
+		failing_query.mutable_query()->set_sql("SELECT 7 AS answer");
+		REQUIRE(handler.HandleQuery(failing_query, registration).ok());
+		REQUIRE(registration.last_request_sequence == 3);
+		REQUIRE_FALSE(handler.HandleQuery(query, registration).ok());
+	}
+	SECTION("A failed query leaves the previous action replayable") {
+		auto action = request(2);
+		action.mutable_execute_statement()->set_sql("SELECT 9 AS answer");
+		REQUIRE(handler.HandleAction(action, registration, response).ok());
+		REQUIRE(response.success());
+		auto expected = response.SerializeAsString();
+		REQUIRE_FALSE(handler.HandleQuery(failing_query, registration).ok());
+		REQUIRE(registration.last_request_sequence == 2);
+		response.Clear();
+		REQUIRE(handler.HandleAction(action, registration, response).ok());
+		REQUIRE(response.SerializeAsString() == expected);
+	}
 }

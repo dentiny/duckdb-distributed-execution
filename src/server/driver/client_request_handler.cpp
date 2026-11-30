@@ -34,10 +34,7 @@ arrow::Status ClientRequestHandler::HandleAction(const distributed::DistributedR
 	bool replay = false;
 	ARROW_RETURN_NOT_OK(registration.CheckRequestReplay(request, ClientRequestTransport::ACTION, signature, replay));
 	if (replay) {
-		if (!response.ParseFromString(registration.last_action_response)) {
-			return arrow::Status::Invalid("Failed to parse cached operation response");
-		}
-		return arrow::Status::OK();
+		return registration.RestoreActionResponse(response);
 	}
 
 	switch (request.request_case()) {
@@ -69,8 +66,7 @@ arrow::Status ClientRequestHandler::HandleQuery(const distributed::DistributedRe
 		return arrow::Status::OK();
 	}
 	// A new request means the previous result can no longer be replayed, so release it before running this query.
-	registration.last_query_schema.reset();
-	registration.last_query_batches.clear();
+	registration.InvalidateQueryReplay();
 	std::shared_ptr<arrow::Schema> schema;
 	vector<std::shared_ptr<arrow::RecordBatch>> batches;
 	ARROW_RETURN_NOT_OK(RunQuery(request.query(), registration, schema, batches));
@@ -88,10 +84,7 @@ arrow::Status ClientRequestHandler::HandleInsert(const distributed::DistributedR
 	    registration.CheckRequestReplay(request_identity, ClientRequestTransport::DO_PUT, signature, replay));
 	response.set_success(true);
 	if (replay) {
-		if (!response.ParseFromString(registration.last_action_response)) {
-			return arrow::Status::Invalid("Failed to parse cached insertion response");
-		}
-		return arrow::Status::OK();
+		return registration.RestoreActionResponse(response);
 	}
 	if (!batches.empty()) {
 		InsertData(table_name, batches, registration, response);
